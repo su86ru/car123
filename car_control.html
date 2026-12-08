@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>控車</title>
+<style>
+:root{
+  --bg:#f2f2f7; --card:#ffffff; --text:#1c1c1e; --sub:#6e6e73;
+  --accent:#0a84ff; --ok:#34c759; --danger:#ff3b30; --border:#e5e5ea;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#000; --card:#1c1c1e; --text:#f2f2f7; --sub:#98989d; --border:#3a3a3c;
+  }
+}
+*{box-sizing:border-box;}
+html,body{height:100%;}
+body{
+  margin:0; background:var(--bg); color:var(--text);
+  font-family:-apple-system,system-ui,sans-serif;
+  padding-top:env(safe-area-inset-top,0px);
+  padding-bottom:env(safe-area-inset-bottom,0px);
+}
+.wrap{max-width:480px;margin:0 auto;padding:20px 16px 40px;}
+h1{font-size:22px;margin:8px 0 4px;}
+.status{font-size:14px;color:var(--sub);margin-bottom:16px;}
+.status b{color:var(--text);}
+.card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:14px;border:1px solid var(--border);}
+input[type=password],input[type=text]{
+  width:100%;padding:12px;border-radius:10px;border:1px solid var(--border);
+  background:transparent;color:var(--text);font-size:16px;margin-top:6px;
+}
+label{font-size:13px;color:var(--sub);}
+.btn{
+  display:block;width:100%;padding:14px;margin-top:10px;border:none;border-radius:12px;
+  font-size:17px;font-weight:600;color:#fff;background:var(--accent);
+}
+.btn:active{opacity:.7;}
+.btn.secondary{background:var(--border);color:var(--text);}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:4px;}
+.grid .btn{margin-top:0;}
+.btn.lock{background:var(--danger);}
+.btn.unlock{background:var(--ok);}
+.btn:disabled{opacity:.4;}
+.log{font-family:ui-monospace,monospace;font-size:12px;color:var(--sub);white-space:pre-wrap;max-height:120px;overflow-y:auto;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🔑 藍牙控車</h1>
+  <div class="status">狀態:<b id="statusText">尚未連線</b></div>
+
+  <div class="card" id="connectCard">
+    <label>裝置密碼(6 碼數字)</label>
+    <input type="password" id="pwd" inputmode="numeric" maxlength="6" placeholder="000000">
+    <button class="btn" id="connectBtn">🔍 掃描並連線(GRvios)</button>
+  </div>
+
+  <div class="card" id="controlCard" style="display:none">
+    <div class="grid">
+      <button class="btn unlock" data-cmd="0xC2">🔓 解鎖</button>
+      <button class="btn lock" data-cmd="0xC1">🔒 上鎖</button>
+      <button class="btn secondary" data-cmd="0xC4">📣 尋車</button>
+      <button class="btn secondary" data-cmd="0xC3">🧳 後車廂</button>
+      <button class="btn secondary" data-cmd="0xC5">▶️ 啟動</button>
+      <button class="btn secondary" data-cmd="0xC6">⏹ 熄火</button>
+    </div>
+    <button class="btn secondary" id="disconnectBtn" style="margin-top:14px">中斷連線</button>
+  </div>
+
+  <div class="card">
+    <label>紀錄</label>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+
+<script>
+const SERVICE_UUID = '0000ffe0-0000-1000-8000-00805f9b34fb';
+const WRITE_UUID   = '0000ffe4-0000-1000-8000-00805f9b34fb';
+const NOTIFY_UUID  = '0000ffe9-0000-1000-8000-00805f9b34fb';
+
+let device, server, writeChar, notifyChar;
+
+const statusText = document.getElementById('statusText');
+const logEl = document.getElementById('log');
+function log(msg){
+  const t = new Date().toLocaleTimeString();
+  logEl.textContent = `[${t}] ${msg}\n` + logEl.textContent;
+}
+function setStatus(s){ statusText.textContent = s; }
+document.addEventListener('visibilitychange', ()=>{
+  log('頁面可見度改變: ' + document.visibilityState);
+});
+
+function checksum(bytes){
+  let sum = 0;
+  for (const b of bytes) sum += b;
+  return sum & 0xff;
+}
+function buildLoginPacket(pwd){
+  const pb = new Array(6).fill(0);
+  const digits = pwd.padEnd(6,'0').slice(0,6).split('').map(c=>c.charCodeAt(0));
+  // device expects raw ASCII bytes of the password string, like Android getBytes()
+  for (let i=0;i<Math.min(6, digits.length); i++) pb[i] = digits[i];
+  const pkt = [0xCD, 0x0A, 0x00, ...pb];
+  pkt.push(checksum(pkt));
+  return new Uint8Array(pkt);
+}
+function buildControlPacket(cmd){
+  const pkt = [0xCD, 0x0D, cmd];
+  pkt.push(checksum(pkt));
+  return new Uint8Array(pkt);
+}
+
+async function writePacket(bytes){
+  log('送出: ' + [...bytes].map(b=>b.toString(16).padStart(2,'0')).join(' '));
+  await writeChar.writeValueWithoutResponse(bytes);
+}
+
+document.getElementById('connectBtn').onclick = async () => {
+  const pwd = document.getElementById('pwd').value.trim();
+  if (!/^\d{6}$/.test(pwd)) { alert('請輸入 6 碼數字密碼'); return; }
+  if (!navigator.bluetooth) { alert('這個瀏覽器不支援藍牙,請用 Bluefy App 打開本頁'); return; }
+  let hb = null;
+  try{
+    setStatus('掃描中…');
+    log('呼叫 requestDevice…');
+    let hbCount = 0;
+    hb = setInterval(()=>{ hbCount++; log('心跳 ' + hbCount + ' 秒 (等待中)'); }, 1000);
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [SERVICE_UUID]
+    });
+    clearInterval(hb);
+    log('已選擇裝置: ' + device.name + ' / id=' + device.id);
+    device.addEventListener('gattserverdisconnected', () => {
+      log('gattserverdisconnected 事件觸發');
+      setStatus('已斷線');
+      document.getElementById('controlCard').style.display='none';
+      document.getElementById('connectCard').style.display='block';
+    });
+    setStatus('連線中…(gatt.connect)');
+    log('呼叫 gatt.connect()…');
+    server = await Promise.race([
+      device.gatt.connect(),
+      new Promise((_,rej)=>setTimeout(()=>rej(new Error('gatt.connect 逾時(10秒)')),10000))
+    ]);
+    log('gatt.connect 完成,connected=' + server.connected);
+    setStatus('連線中…(取得服務 FFE0)');
+    const service = await Promise.race([
+      server.getPrimaryService(SERVICE_UUID),
+      new Promise((_,rej)=>setTimeout(()=>rej(new Error('getPrimaryService 逾時')),8000))
+    ]);
+    log('已取得服務 FFE0');
+    setStatus('連線中…(取得寫入特徵 FFE4)');
+    writeChar = await service.getCharacteristic(WRITE_UUID);
+    log('已取得寫入特徵 FFE4');
+    setStatus('連線中…(取得通知特徵 FFE9)');
+    notifyChar = await service.getCharacteristic(NOTIFY_UUID);
+    log('已取得通知特徵 FFE9');
+    await notifyChar.startNotifications();
+    log('已開啟通知');
+    notifyChar.addEventListener('characteristicvaluechanged', (e)=>{
+      const v = new Uint8Array(e.target.value.buffer);
+      log('收到: ' + [...v].map(b=>b.toString(16).padStart(2,'0')).join(' '));
+    });
+    setStatus('連線中…(送出登入)');
+    await writePacket(buildLoginPacket(pwd));
+    log('登入封包已送出');
+    setStatus('已連線 ✅ (' + device.name + ')');
+    document.getElementById('controlCard').style.display='block';
+    document.getElementById('connectCard').style.display='none';
+  }catch(err){
+    clearInterval(hb);
+    log('錯誤: ' + (err && err.message ? err.message : err));
+    setStatus('連線失敗');
+  }
+};
+
+document.getElementById('disconnectBtn').onclick = () => {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+};
+
+document.querySelectorAll('[data-cmd]').forEach(btn=>{
+  btn.onclick = async () => {
+    if (!writeChar) { alert('尚未連線'); return; }
+    const cmd = parseInt(btn.getAttribute('data-cmd'), 16);
+    try{ await writePacket(buildControlPacket(cmd)); }
+    catch(err){ log('送出失敗: ' + err.message); }
+  };
+});
+</script>
+</body>
+</html>
